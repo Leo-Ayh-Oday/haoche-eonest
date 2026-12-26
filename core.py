@@ -38,8 +38,8 @@ from pathlib import Path
 BASE_DIR = Path(__file__).resolve().parent
 
 # 版本号：后台页脚、App 关于页、/api/health 都用它，方便确认容器跑的是哪一版
-VERSION="1.3.24"
-VERSION_CODE=154
+VERSION="1.4.0"
+VERSION_CODE=155
 
 DB_PATH = os.environ.get("EONEST_DB", "/data/eonest.db")
 # 没显式给目录时，跟着数据库放，避免只设了 EONEST_DB 却写不进 /data

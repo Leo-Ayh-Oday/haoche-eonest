@@ -174,8 +174,8 @@
   }
 
   /* ---------------- 登录态 & 接口 ---------------- */
-  var APP_VER='1.3.24';
-  var APP_CODE=154;
+  var APP_VER='1.4.0';
+  var APP_CODE=155;
   var TOKEN = localStorage.getItem(LS.token) || '';
   var S = null;
   var CFG = null;
