@@ -2869,7 +2869,7 @@
       h.push('<div class="thumb-row" id="wgThumbs">');
       list.slice(0, 8).forEach(function (p, i) {
         h.push('<button class="thumb ' + ((String(c.photo) === String(p.id) || (!c.photo && i === 0)) ? 'on' : '') +
-          '" data-wp="' + p.id + '"><img src="/api/ui/photo/' + p.id + '?i=0&t=' + (TOKEN || '') + '" alt=""></button>');
+          '" data-wp="' + esc(p.id) + '"><img data-photo="/api/ui/photo/' + encodeURIComponent(p.id) + '?i=0" alt=""></button>');
       });
       h.push('</div>');
     } else {
@@ -2907,6 +2907,7 @@
       '<button class="btn ghost" id="wgApply">应用到小卡</button>' +
       '<button class="btn" id="wgPin">放到桌面</button></div>');
     openSheet(h.join(''), 'tall');
+    $$('#wgThumbs img[data-photo]').forEach(function (im) { loadPhoto(im.dataset.photo, im); });
 
     var bgWheel = $('#wgWheelBg'), txWheel = $('#wgWheelTx');
     function paint() {
