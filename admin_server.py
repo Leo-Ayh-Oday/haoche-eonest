@@ -71,11 +71,42 @@ def guarded(request: Request):
     return sess
 
 
-def need(request: Request):
+ROLE_LEVEL = {"viewer": 1, "admin": 2, "owner": 3}
+
+
+def role_level(role) -> int:
+    return ROLE_LEVEL.get(str(role or ""), 0)
+
+
+def need(request: Request, min_role: str = "viewer"):
     sess = guarded(request)
     if not sess:
         return None, RedirectResponse("/admin/login", status_code=303)
+    if role_level(sess.get("role")) < role_level(min_role):
+        return None, Response("无权限：当前账号角色不足", status_code=403,
+                              media_type="text/plain; charset=utf-8")
     return sess, None
+
+
+@app.middleware("http")
+async def admin_write_guard(request: Request, call_next):
+    """所有后台写操作统一兜底：viewer 只读；管理员管理只允许 owner。"""
+    path = request.url.path
+    if request.method in ("POST", "PUT", "PATCH", "DELETE") and \
+            (path == "/admin" or path.startswith("/admin/")):
+        if path == "/admin/login":
+            return await call_next(request)
+        sess = guarded(request)
+        if not sess:
+            return RedirectResponse("/admin/login", status_code=303)
+        # 修改自己的密码对任何已登录管理员开放
+        if path == "/admin/password":
+            return await call_next(request)
+        required = "owner" if (path == "/admin/admins" or path.startswith("/admin/admins/")) else "admin"
+        if role_level(sess.get("role")) < role_level(required):
+            return Response("无权限：当前账号角色不足", status_code=403,
+                            media_type="text/plain; charset=utf-8")
+    return await call_next(request)
 
 
 def ip_of(request: Request) -> str:
@@ -413,8 +444,8 @@ def user_status(request: Request, uid: int, status: str = Form(...)):
 
 @app.post("/admin/users/{uid}/clear")
 def user_clear(request: Request, uid: int):
-    """1.3.16 清除用户数据：账号留着，两人的共同数据全清、配对解除。"""
-    sess, redir = need(request)
+    """1.3.16 清除用户数据：账号留着，当前空间的数据全清、配对解除。"""
+    sess, redir = need(request, "admin")
     if redir:
         return redir
     with db() as conn:
@@ -422,29 +453,29 @@ def user_clear(request: Request, uid: int):
         if not u:
             return RedirectResponse("/admin/users?msg=没找到这个用户", status_code=303)
         p = one(conn, "SELECT id FROM pairs WHERE uid_a=? OR uid_b=?", (uid, uid))
-        pid = str(p["id"]) if p else ""
+        # 业务表用的是 p{min(uid)} / u{uid} 这类字符串 pair_id，不是 pairs.id 整数
+        pid = pair_id_of(conn, uid)
         killed = 0
-        if pid:
-            post_ids = [r["id"] for r in rows(conn, "SELECT id FROM posts WHERE pair_id=?", (pid,))]
-            check_ids = [r["id"] for r in rows(conn, "SELECT id FROM checks WHERE pair_id=?", (pid,))]
-            for x in post_ids:
-                conn.execute("DELETE FROM post_likes WHERE post_id=?", (x,))
-                conn.execute("DELETE FROM post_comments WHERE post_id=?", (x,))
-            for x in check_ids:
-                conn.execute("DELETE FROM check_ticks WHERE check_id=?", (x,))
-            for t in ("diaries", "albums", "album_items", "anniversaries", "checks", "wishes",
-                      "posts", "messages", "watch_items", "tracks", "pair_profile",
-                      "locations", "listen_stats"):
-                cur = conn.execute(f"DELETE FROM {t} WHERE pair_id=?", (pid,))
-                killed += cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
-            conn.execute("DELETE FROM pairs WHERE id=?", (p["id"],))
-            conn.execute("UPDATE pair_requests SET status='canceled' "
-                         "WHERE status='pending' AND (from_uid=? OR to_uid=?)", (uid, uid))
+        post_ids = [r["id"] for r in rows(conn, "SELECT id FROM posts WHERE pair_id=?", (pid,))]
+        check_ids = [r["id"] for r in rows(conn, "SELECT id FROM checks WHERE pair_id=?", (pid,))]
+        for x in post_ids:
+            conn.execute("DELETE FROM post_likes WHERE post_id=?", (x,))
+            conn.execute("DELETE FROM post_comments WHERE post_id=?", (x,))
+        for x in check_ids:
+            conn.execute("DELETE FROM check_ticks WHERE check_id=?", (x,))
+        for t in ("diaries", "albums", "album_items", "anniversaries", "checks", "wishes",
+                  "posts", "messages", "watch_items", "tracks", "pair_profile",
+                  "locations", "listen_stats"):
+            cur = conn.execute(f"DELETE FROM {t} WHERE pair_id=?", (pid,))
+            killed += cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+        conn.execute("DELETE FROM pairs WHERE uid_a=? OR uid_b=?", (uid, uid))
+        conn.execute("UPDATE pair_requests SET status='canceled' "
+                     "WHERE status='pending' AND (from_uid=? OR to_uid=?)", (uid, uid))
         conn.execute("DELETE FROM sessions WHERE uid=?", (uid,))   # 强制该用户重新登录
         conn.execute("UPDATE users SET pair_code='' WHERE id=?", (uid,))
-        audit(conn, sess["username"], "user_clear", f"{u['email']} rows={killed}", ip_of(request))
-    log.info("清除用户数据 uid=%s email=%s 删除行=%s", uid, u["email"], killed)
-    return RedirectResponse("/admin/users?msg=已清除该用户的全部数据（账号保留，已解除配对）",
+        audit(conn, sess["username"], "user_clear", f"{u['email']} pid={pid} rows={killed}", ip_of(request))
+    log.info("清除用户数据 uid=%s email=%s pid=%s 删除行=%s", uid, u["email"], pid, killed)
+    return RedirectResponse("/admin/users?msg=已清除该用户的当前空间数据（账号保留，已解除配对）",
                             status_code=303)
 
 
@@ -489,15 +520,20 @@ def admins_page(request: Request, msg: str = ""):
     sess, redir = need(request)
     if redir:
         return redir
+    is_owner = role_level(sess.get("role")) >= role_level("owner")
     with db() as conn:
-        items = rows(conn, "SELECT * FROM admins ORDER BY role='owner' DESC, id")
-    return render(request, "admins.html", sess=sess, items=items, msg=msg, active="admins")
+        if is_owner:
+            items = rows(conn, "SELECT * FROM admins ORDER BY role='owner' DESC, id")
+        else:
+            items = rows(conn, "SELECT * FROM admins WHERE id=?", (sess["id"],))
+    return render(request, "admins.html", sess=sess, items=items, msg=msg, active="admins",
+                  is_owner=is_owner)
 
 
 @app.post("/admin/admins/new")
 def admins_new(request: Request, username: str = Form(...), password: str = Form(...),
                role: str = Form("admin")):
-    sess, redir = need(request)
+    sess, redir = need(request, "owner")
     if redir:
         return redir
     username = username.strip().lower()
@@ -518,7 +554,7 @@ def admins_new(request: Request, username: str = Form(...), password: str = Form
 
 @app.post("/admin/admins/{aid}/reset")
 def admins_reset(request: Request, aid: int, password: str = Form(...)):
-    sess, redir = need(request)
+    sess, redir = need(request, "owner")
     if redir:
         return redir
     if len(password) < 8:
@@ -536,7 +572,7 @@ def admins_reset(request: Request, aid: int, password: str = Form(...)):
 
 @app.post("/admin/admins/{aid}/toggle")
 def admins_toggle(request: Request, aid: int):
-    sess, redir = need(request)
+    sess, redir = need(request, "owner")
     if redir:
         return redir
     with db() as conn:
@@ -554,7 +590,7 @@ def admins_toggle(request: Request, aid: int):
 
 @app.post("/admin/admins/{aid}/delete")
 def admins_delete(request: Request, aid: int):
-    sess, redir = need(request)
+    sess, redir = need(request, "owner")
     if redir:
         return redir
     with db() as conn:
