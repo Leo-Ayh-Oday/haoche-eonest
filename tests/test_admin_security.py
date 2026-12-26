@@ -168,11 +168,12 @@ def test_clear_user_deletes_real_pair_space_and_keeps_account(client, admin_clie
     assert client.post("/api/ui/record", headers=bearer(ta),
                        json={"content": "一条记录", "media": []}).json()["ok"]
 
-    pid = f"p{min(ua, ub)}"
     tables = ("diaries", "albums", "album_items", "anniversaries", "checks", "wishes",
               "posts", "messages", "watch_items", "tracks", "pair_profile", "locations",
               "listen_stats")
     with core.db() as conn:
+        pid = core.pair_id_of(conn, ua)
+        assert pid.startswith("p") and len(pid) == 25
         assert core.one(conn, "SELECT COUNT(*) c FROM pairs")["c"] == 1
         for t in ("messages", "anniversaries", "posts", "pair_profile"):
             assert core.one(conn, f"SELECT COUNT(*) c FROM {t} WHERE pair_id=?", (pid,))["c"] > 0

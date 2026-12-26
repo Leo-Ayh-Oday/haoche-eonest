@@ -30,7 +30,10 @@ def test_message_route_writes_messages_not_feedback(client):
 
     with core.db() as conn:
         row = core.one(conn, "SELECT pair_id, from_uid, content FROM messages")
-    assert row["pair_id"] == f"p{min(ua, ub)}"
+        pid = core.pair_id_of(conn, ua)
+    assert row["pair_id"] == pid
+    assert pid.startswith("p") and len(pid) == 25
+    assert pid != f"p{min(ua, ub)}"  # 不再是可预测的 p{min(uid)}
     assert row["from_uid"] == ua
     assert row["content"] == "想你"
 

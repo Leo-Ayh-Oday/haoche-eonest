@@ -233,9 +233,9 @@ def users_page(request: Request, q: str = "", msg: str = ""):
             u["pair_code"] = ensure_pair_code(conn, uid)
             u["code_left"] = pair_code_left(conn, uid)
         pmap = {}
-        for p in rows(conn, "SELECT uid_a,uid_b FROM pairs"):
-            pmap[p["uid_a"]] = p["uid_b"]
-            pmap[p["uid_b"]] = p["uid_a"]
+        for p in rows(conn, "SELECT uid_a,uid_b,space_key FROM pairs"):
+            pmap[p["uid_a"]] = p
+            pmap[p["uid_b"]] = p
         stats = {"photos": {}, "msgs": {}, "notes": {}, "checks": {}, "anns": {}, "last": {}}
         for key, sql in (("photos", "SELECT pair_id,COUNT(*) c FROM album_items WHERE deleted=0 GROUP BY pair_id"),
                          ("notes", "SELECT pair_id,COUNT(*) c FROM posts WHERE deleted=0 GROUP BY pair_id"),
@@ -258,7 +258,8 @@ def users_page(request: Request, q: str = "", msg: str = ""):
             if uid in used:
                 continue
             u = all_users[uid]
-            mate = pmap.get(uid)
+            peer = pmap.get(uid)
+            mate = (peer["uid_b"] if peer["uid_a"] == uid else peer["uid_a"]) if peer else None
             g = {"members": [u], "kind": "single", "data_uid": uid}
             if mate and mate in all_users:
                 other = all_users[mate]
@@ -267,7 +268,7 @@ def users_page(request: Request, q: str = "", msg: str = ""):
                 g["data_uid"] = min(uid, mate)
                 used.add(mate)
             used.add(uid)
-            pid = f"p{min(uid, mate)}" if mate else f"u{uid}"
+            pid = (peer["space_key"] or f"u{uid}") if peer else f"u{uid}"
             g["pid"] = pid
             g["photos"] = stats["photos"].get(pid, 0)
             g["msgs"] = stats["msgs"].get(pid, 0)
@@ -406,7 +407,10 @@ def user_pair(request: Request, uid: int, code: str = Form("")):
         if one(conn, "SELECT id FROM pairs WHERE uid_a=? OR uid_b=?",
                (target["id"], target["id"])):
             return _back(f"{target['nickname'] or target['email']} 已经和别人配对了")
-        bind_pair(conn, int(uid), int(target["id"]), code)
+        try:
+            bind_pair(conn, int(uid), int(target["id"]), code)
+        except ValueError as ex:
+            return _back(str(ex))
         audit(conn, sess["username"], "user_pair",
               f"{uid}<->{target['id']}({code})", ip_of(request))
     log.info("后台代办配对 uid=%s 对方=%s by %s", uid, code, sess["username"])
@@ -453,7 +457,7 @@ def user_clear(request: Request, uid: int):
         if not u:
             return RedirectResponse("/admin/users?msg=没找到这个用户", status_code=303)
         p = one(conn, "SELECT id FROM pairs WHERE uid_a=? OR uid_b=?", (uid, uid))
-        # 业务表用的是 p{min(uid)} / u{uid} 这类字符串 pair_id，不是 pairs.id 整数
+        # 业务表用 pair_id_of() 返回的空间 key（u{uid} 或随机 p...），不是 pairs.id 整数
         pid = pair_id_of(conn, uid)
         killed = 0
         post_ids = [r["id"] for r in rows(conn, "SELECT id FROM posts WHERE pair_id=?", (pid,))]

@@ -247,10 +247,22 @@ CREATE TABLE IF NOT EXISTS wishes (
 );
 CREATE TABLE IF NOT EXISTS pairs (
   id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT NOT NULL UNIQUE,
-  uid_a INTEGER NOT NULL, uid_b INTEGER NOT NULL, created_at INTEGER NOT NULL
+  uid_a INTEGER NOT NULL, uid_b INTEGER NOT NULL,
+  space_key TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_pairs_a ON pairs(uid_a);
 CREATE INDEX IF NOT EXISTS idx_pairs_b ON pairs(uid_b);
+
+-- 这一对用户的永久空间：随机 space_key，同两人重配恢复，换伴侣绝不复用
+CREATE TABLE IF NOT EXISTS pair_spaces (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  space_key TEXT NOT NULL UNIQUE,
+  uid_low INTEGER NOT NULL,
+  uid_high INTEGER NOT NULL,
+  created_at INTEGER NOT NULL,
+  last_paired_at INTEGER NOT NULL DEFAULT 0,
+  UNIQUE(uid_low, uid_high)
+);
 
 -- 配对要双方确认：一方发起，另一方点「确认」才真正绑定
 CREATE TABLE IF NOT EXISTS pair_requests (
@@ -548,6 +560,31 @@ def _migrate(conn) -> None:
                  "updated_at INTEGER NOT NULL, PRIMARY KEY (uid, day, pkg))")
 
 
+def _pair_space_tables() -> tuple:
+    return PAIR_TABLES + ("pair_profile", "listen_stats")
+
+
+def _move_space_data(conn, old_pid: str, new_pid: str) -> None:
+    """把旧版 p{min(uid)} 的数据并入该对用户的永久空间；新 key 必须尚未被占用。"""
+    if not old_pid or old_pid == new_pid:
+        return
+    for t in _pair_space_tables():
+        try:
+            conn.execute("UPDATE %s SET pair_id=? WHERE pair_id=?" % t, (new_pid, old_pid))
+        except Exception:
+            pass
+
+
+def _migrate_pair_spaces(conn) -> None:
+    """给活跃配对补随机 space_key，并把旧版 p{min(uid)} 数据迁到新 key。"""
+    for p in rows(conn, "SELECT * FROM pairs WHERE space_key='' OR space_key IS NULL"):
+        key = _ensure_pair_space(conn, p["uid_a"], p["uid_b"])
+        legacy = "p%d" % min(int(p["uid_a"]), int(p["uid_b"]))
+        # 新 key 是随机生成的，不会等于 legacy；这里只做一次搬迁，重复启动不会重复动数据
+        _move_space_data(conn, legacy, key)
+        conn.execute("UPDATE pairs SET space_key=? WHERE id=?", (key, p["id"]))
+
+
 def _init_db_once(conn) -> None:
     _ensure_wal(conn)
     conn.executescript(SCHEMA)
@@ -559,6 +596,7 @@ def _init_db_once(conn) -> None:
                   "pair_code_at": "INTEGER NOT NULL DEFAULT 0"},
         "locations": {"accuracy": "REAL NOT NULL DEFAULT 0"},
         "pair_profile": {"listen_goal_min": "INTEGER NOT NULL DEFAULT 0"},
+        "pairs": {"space_key": "TEXT NOT NULL DEFAULT ''"},
         # 1.3.16：版本先预保存（published=0），后台点发布才推给用户
         "releases": {"published": "INTEGER NOT NULL DEFAULT 1"},
     }
@@ -567,6 +605,7 @@ def _init_db_once(conn) -> None:
         for col, ddl in cols.items():
             if col not in have:
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
+    _migrate_pair_spaces(conn)
     for k, v in DEFAULT_SETTINGS.items():
         conn.execute("INSERT OR IGNORE INTO settings(key,value,updated_at) VALUES(?,?,?)",
                      (k, v, now()))
@@ -687,10 +726,39 @@ def drop_admin_session(token: str | None) -> None:
 # =========================================================================
 # 配对空间
 # =========================================================================
+def _ensure_pair_space(conn, uid_a: int, uid_b: int) -> str:
+    """按无序用户对取/建永久空间；同两人重配复用同一 key，换人得到新 key。"""
+    a, b = int(uid_a), int(uid_b)
+    low, high = (a, b) if a < b else (b, a)
+    r = one(conn, "SELECT space_key FROM pair_spaces WHERE uid_low=? AND uid_high=?",
+            (low, high))
+    if r:
+        return r["space_key"]
+    while True:
+        key = "p" + secrets.token_hex(12)
+        if one(conn, "SELECT id FROM pair_spaces WHERE space_key=?", (key,)):
+            continue
+        try:
+            conn.execute(
+                "INSERT INTO pair_spaces(space_key,uid_low,uid_high,created_at,last_paired_at) "
+                "VALUES(?,?,?,?,?)", (key, low, high, now(), 0))
+            return key
+        except sqlite3.IntegrityError:
+            r = one(conn, "SELECT space_key FROM pair_spaces WHERE uid_low=? AND uid_high=?",
+                    (low, high))
+            if r:
+                return r["space_key"]
+            # 极小概率 space_key 冲突，继续换一个随机 key
+
+
 def pair_id_of(conn, uid: int) -> str:
     p = one(conn, "SELECT * FROM pairs WHERE uid_a=? OR uid_b=?", (uid, uid))
     if p:
-        return f"p{min(p['uid_a'], p['uid_b'])}"
+        key = p["space_key"] or ""
+        if not key:
+            key = _ensure_pair_space(conn, p["uid_a"], p["uid_b"])
+            conn.execute("UPDATE pairs SET space_key=? WHERE id=?", (key, p["id"]))
+        return key
     return f"u{uid}"
 
 
@@ -827,13 +895,17 @@ def merge_pair_data(conn, pid_new: str, pids_old) -> None:
 
 
 def bind_pair(conn, uid_a: int, uid_b: int, code: str) -> None:
-    """真正落库：建 pairs、并数据、合并听歌时长、清掉待处理邀请。"""
-    try:
-        conn.execute("INSERT INTO pairs(code,uid_a,uid_b,created_at) VALUES(?,?,?,?)",
-                     (code, uid_a, uid_b, now()))
-    except Exception:
-        conn.execute("UPDATE pairs SET uid_a=?,uid_b=? WHERE code=?", (uid_a, uid_b, code))
-    pid_new = f"p{min(uid_a, uid_b)}"
+    """真正落库：取/建这一对的永久空间、建 pairs、并数据、清待处理邀请。"""
+    if uid_a == uid_b:
+        raise ValueError("不能和自己配对")
+    if one(conn, "SELECT id FROM pairs WHERE uid_a IN (?,?) OR uid_b IN (?,?)",
+           (uid_a, uid_b, uid_a, uid_b)):
+        raise ValueError("其中一方已经处于配对中")
+    pid_new = _ensure_pair_space(conn, uid_a, uid_b)
+    conn.execute(
+        "INSERT INTO pairs(code,uid_a,uid_b,space_key,created_at) VALUES(?,?,?,?,?)",
+        (code, uid_a, uid_b, pid_new, now()))
+    conn.execute("UPDATE pair_spaces SET last_paired_at=? WHERE space_key=?", (now(), pid_new))
     merge_pair_data(conn, pid_new, [f"u{uid_a}", f"u{uid_b}"])
     for old in (f"u{uid_a}", f"u{uid_b}"):
         r = one(conn, "SELECT * FROM listen_stats WHERE pair_id=?", (old,))
@@ -843,12 +915,13 @@ def bind_pair(conn, uid_a: int, uid_b: int, code: str) -> None:
             conn.execute("UPDATE listen_stats SET seconds=seconds+? WHERE pair_id=?",
                          (r["seconds"], pid_new))
             conn.execute("DELETE FROM listen_stats WHERE pair_id=?", (old,))
-    conn.execute("UPDATE pair_requests SET status='canceled' WHERE (from_uid=? OR to_uid=?) "
-                 "AND status='pending'", (uid_a, uid_b))
+    conn.execute("UPDATE pair_requests SET status='canceled' WHERE status='pending' AND "
+                 "(from_uid IN (?,?) OR to_uid IN (?,?))",
+                 (uid_a, uid_b, uid_a, uid_b))
 
 
 def unbind_pair(conn, uid: int) -> bool:
-    """解除配对：删掉 pairs 行，两人回到单人空间（历史数据留在合并后的空间里）。"""
+    """解除配对：只删 pairs 活跃行；这一对用户的永久空间与历史数据保留，重配可恢复。"""
     p = one(conn, "SELECT id FROM pairs WHERE uid_a=? OR uid_b=?", (uid, uid))
     if not p:
         return False
