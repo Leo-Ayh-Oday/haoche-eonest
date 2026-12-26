@@ -14,7 +14,7 @@
     <nav class="nav">
       <a href="/admin" class="{{ 'active' if active=='dashboard' }}"><span class="ico">◈</span>概览</a>
       <a href="/admin/users" class="{{ 'active' if active=='users' }}"><span class="ico">◉</span>用户</a>
-      <a href="/admin/admins" class="{{ 'active' if active=='admins' }}"><span class="ico">◆</span>管理员</a>
+      <a href="/admin/admins" class="{{ 'active' if active=='admins' }}"><span class="ico">◆</span>{{ '管理员' if sess and sess.role == 'owner' else '账号密码' }}</a>
       <a href="/admin/content" class="{{ 'active' if active=='content' }}"><span class="ico">▤</span>公告与版本</a>
       <div class="sep"></div>
       <a href="/admin/mail" class="{{ 'active' if active=='mail' }}"><span class="ico">✉</span>发信邮箱</a>
