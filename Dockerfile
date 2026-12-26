@@ -8,12 +8,8 @@ ENV PYTHONUNBUFFERED=1 \
 
 WORKDIR /app
 
-RUN pip install --no-cache-dir \
-    fastapi \
-    "uvicorn[standard]" \
-    jinja2 \
-    python-multipart \
-    segno
+COPY requirements.txt ./
+RUN pip install --no-cache-dir -r requirements.txt
 
 # 公共层 + 两个服务 + 后台模板与样式
 COPY core.py ./
