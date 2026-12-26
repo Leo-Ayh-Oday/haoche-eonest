@@ -11,7 +11,10 @@ import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
+import android.content.pm.Signature;
+import android.content.pm.SigningInfo;
 import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
@@ -46,6 +49,10 @@ import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.security.MessageDigest;
+import java.util.HashSet;
+import java.util.Locale;
+import java.util.Set;
 
 /**
  * 与安时册 · 外壳（1.2.0）
@@ -63,6 +70,7 @@ public class MainActivity extends Activity {
     private static final String CH_ID = "eonest_msg";
     private static final int REQ_CAPTURE = 1005;     // 系统相机
     private static final int REQ_INAPP = 1007;       // 应用内相机
+    private static final long MAX_APK_BYTES = 150L * 1024 * 1024;
 
     private Uri captureUri;
     private File inAppFile;
@@ -105,15 +113,23 @@ public class MainActivity extends Activity {
         s.setJavaScriptEnabled(true);
         s.setDomStorageEnabled(true);
         s.setDatabaseEnabled(true);
-        s.setAllowFileAccess(true);
-        s.setAllowContentAccess(true);
+        // 只加载打包在 assets 里的页面；禁止网页再读任意本地/Content 文件
+        s.setAllowFileAccess(false);
+        s.setAllowContentAccess(false);
+        try {
+            s.setAllowFileAccessFromFileURLs(false);
+            s.setAllowUniversalAccessFromFileURLs(false);
+        } catch (Exception ignored) {}
         s.setLoadWithOverviewMode(false);
         s.setUseWideViewPort(false);
         s.setBuiltInZoomControls(false);
         s.setDisplayZoomControls(false);
         s.setSupportZoom(false);
         s.setMediaPlaybackRequiresUserGesture(false);
-        s.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+        s.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
+        s.setJavaScriptCanOpenWindowsAutomatically(false);
+        s.setSupportMultipleWindows(false);
+        s.setSafeBrowsingEnabled(true);
         s.setCacheMode(WebSettings.LOAD_DEFAULT);
         s.setGeolocationEnabled(true);
         if (Build.VERSION.SDK_INT >= 29) {
@@ -128,12 +144,17 @@ public class MainActivity extends Activity {
         web.setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, String url) {
-                return openExternal(url);
+                if (isTrustedAssetUrl(url)) return false;
+                openExternal(url);
+                return true;
             }
 
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, android.webkit.WebResourceRequest req) {
-                return openExternal(req.getUrl().toString());
+                String url = req.getUrl().toString();
+                if (isTrustedAssetUrl(url)) return false;
+                openExternal(url);
+                return true;
             }
         });
 
@@ -843,6 +864,11 @@ public class MainActivity extends Activity {
 
     private void downloadAndInstall(final String url, final boolean retried) {
         if (url == null || url.isEmpty()) return;
+        final String raw = url.trim();
+        if (!raw.toLowerCase(Locale.ROOT).startsWith("https://")) {
+            js("EonestInstall('error','更新只支持 HTTPS 地址')");
+            return;
+        }
         if (Build.VERSION.SDK_INT >= 26 && !getPackageManager().canRequestPackageInstalls()) {
             toast("请先允许「安装未知应用」，再点一次更新");
             try {
@@ -864,7 +890,7 @@ public class MainActivity extends Activity {
                 java.io.InputStream in = null;
                 java.io.FileOutputStream fo = null;
                 try {
-                    String bust = url + (url.indexOf('?') >= 0 ? "&" : "?") + "t=" + System.currentTimeMillis();
+                    String bust = raw + (raw.indexOf('?') >= 0 ? "&" : "?") + "t=" + System.currentTimeMillis();
                     java.net.URL u = new java.net.URL(bust);
                     conn = (java.net.HttpURLConnection) u.openConnection();
                     conn.setInstanceFollowRedirects(true);
@@ -872,9 +898,13 @@ public class MainActivity extends Activity {
                     conn.setReadTimeout(30000);
                     conn.setRequestProperty("User-Agent", "EonestApp");
                     conn.connect();
+                    if (!"https".equalsIgnoreCase(conn.getURL().getProtocol())) {
+                        throw new java.io.IOException("更新地址不是 HTTPS");
+                    }
                     int code = conn.getResponseCode();
                     if (code != 200) throw new java.io.IOException("HTTP " + code);
                     int total = conn.getContentLength();
+                    if (total > MAX_APK_BYTES) throw new java.io.IOException("安装包太大");
                     in = conn.getInputStream();
                     fo = new java.io.FileOutputStream(out);
                     byte[] buf = new byte[8192];
@@ -882,8 +912,9 @@ public class MainActivity extends Activity {
                     int n;
                     int lastPct = -10;
                     while ((n = in.read(buf)) > 0) {
-                        fo.write(buf, 0, n);
                         got += n;
+                        if (got > MAX_APK_BYTES) throw new java.io.IOException("安装包太大");
+                        fo.write(buf, 0, n);
                         if (total > 0) {
                             int pct = (int) (got * 100 / total);
                             if (pct >= lastPct + 10) {
@@ -898,19 +929,30 @@ public class MainActivity extends Activity {
                     in.close();
                     in = null;
                     final java.io.File apk = out;
-                    // 校验下载到的包确实比当前版本新，避免边缘缓存把旧包塞回来白装一遍
+                    // 严格校验：必须同包名、同签名、版本号更大，防恶意/串包 APK
                     long curCode = 0, newCode = 0;
                     String newName = "";
-                    try {
-                        curCode = verCode(getPackageManager().getPackageInfo(getPackageName(), 0));
-                    } catch (Exception ignored) {}
-                    android.content.pm.PackageInfo pi =
-                            getPackageManager().getPackageArchiveInfo(apk.getAbsolutePath(), 0);
+                    int sigFlags = Build.VERSION.SDK_INT >= 28
+                            ? PackageManager.GET_SIGNING_CERTIFICATES
+                            : PackageManager.GET_SIGNATURES;
+                    PackageInfo curPi = getPackageManager().getPackageInfo(getPackageName(), sigFlags);
+                    PackageInfo pi = getPackageManager().getPackageArchiveInfo(apk.getAbsolutePath(), sigFlags);
                     if (pi == null) {
                         apk.delete();
                         js("EonestInstall('error','下载到的安装包损坏，请重试')");
                         return;
                     }
+                    if (!getPackageName().equals(pi.packageName)) {
+                        apk.delete();
+                        js("EonestInstall('error','安装包不是本应用，已拒绝')");
+                        return;
+                    }
+                    if (!sameSigners(curPi, pi)) {
+                        apk.delete();
+                        js("EonestInstall('error','安装包签名不一致，已拒绝')");
+                        return;
+                    }
+                    curCode = verCode(curPi);
                     newCode = verCode(pi);
                     newName = pi.versionName == null ? ("build " + newCode) : pi.versionName;
                     if (newCode <= curCode) {
@@ -953,6 +995,34 @@ public class MainActivity extends Activity {
         } catch (Exception e) { return 0L; }
     }
 
+    private static Set<String> signerDigests(PackageInfo pi) {
+        Set<String> out = new HashSet<>();
+        if (pi == null) return out;
+        Signature[] sigs = null;
+        if (Build.VERSION.SDK_INT >= 28) {
+            SigningInfo si = pi.signingInfo;
+            if (si != null) sigs = si.getApkContentsSigners();
+        } else {
+            sigs = pi.signatures;
+        }
+        if (sigs == null) return out;
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            for (Signature sig : sigs) {
+                byte[] d = md.digest(sig.toByteArray());
+                StringBuilder sb = new StringBuilder();
+                for (byte b : d) sb.append(String.format(Locale.ROOT, "%02x", b & 0xff));
+                out.add(sb.toString());
+            }
+        } catch (Exception ignored) {}
+        return out;
+    }
+
+    private static boolean sameSigners(PackageInfo current, PackageInfo archive) {
+        Set<String> a = signerDigests(current), b = signerDigests(archive);
+        return !a.isEmpty() && a.equals(b);
+    }
+
     private void installApk(java.io.File f) {
         try {
             Uri uri = com.eonest.app.ApkProvider.uriFor(f);
@@ -967,14 +1037,22 @@ public class MainActivity extends Activity {
 
     /* ================= 外链 ================= */
 
+    /** 只有打包进 assets/ui 的本地页面允许留在 WebView；其余导航一律拦下 */
+    private boolean isTrustedAssetUrl(String url) {
+        return url != null && url.startsWith("file:///android_asset/ui/");
+    }
+
     private boolean openExternal(String url) {
         if (url == null) return false;
-        if (url.startsWith("file://") || url.startsWith("about:") || url.startsWith("blob:")) return false;
+        String u = url.trim();
+        String lower = u.toLowerCase(Locale.ROOT);
+        if (!lower.startsWith("http://") && !lower.startsWith("https://")) return false;
         try {
-            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(u)));
+            return true;
         } catch (Exception ignored) {
+            return false;
         }
-        return true;
     }
 
     /* ================= 返回键 ================= */
@@ -1500,8 +1578,8 @@ public class MainActivity extends Activity {
         }
 
         @JavascriptInterface
-        public void openUrl(String url) {
-            if (url != null) openExternal(url);
+        public boolean openUrl(String url) {
+            return url != null && openExternal(url);
         }
 
         @JavascriptInterface
