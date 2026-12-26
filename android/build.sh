@@ -53,7 +53,12 @@ echo "== 4/5 dex"
 "$BT/d8" --min-api 26 --lib "$AJ" --output build/dex \
     $(find build/classes -name '*.class')
 cp build/base.apk build/app.apk
-(cd build && zip -q -j app.apk dex/classes.dex)
+python3 - "$PWD/build/app.apk" "$PWD/build/dex/classes.dex" <<'PY'
+import sys, zipfile
+apk, dex = sys.argv[1], sys.argv[2]
+with zipfile.ZipFile(apk, "a", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+    z.write(dex, "classes.dex")
+PY
 
 echo "== 5/5 对齐 + 签名"
 "$BT/zipalign" -f -p 4 build/app.apk build/aligned.apk
