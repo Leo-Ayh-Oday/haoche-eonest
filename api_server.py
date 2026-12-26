@@ -1832,9 +1832,12 @@ async def pair_request(request: Request):
         back = one(conn, "SELECT id FROM pair_requests WHERE from_uid=? AND to_uid=? "
                          "AND status='pending'", (target["id"], u["uid"]))
         if back:
+            try:
+                _bind_pair(conn, u["uid"], target["id"], code)
+            except ValueError as ex:
+                return fail(str(ex))
             conn.execute("UPDATE pair_requests SET status='accepted',decided_at=? WHERE id=?",
                          (now(), back["id"]))
-            _bind_pair(conn, u["uid"], target["id"], code)
             return ok({"paired": True, "partner": target["nickname"]})
         conn.execute("DELETE FROM pair_requests WHERE from_uid=? AND to_uid=? AND status='rejected'",
                      (u["uid"], target["id"]))
@@ -1855,9 +1858,15 @@ async def pair_confirm(request: Request):
             return fail("这条请求已经不在了", 404)
         if one(conn, "SELECT id FROM pairs WHERE uid_a=? OR uid_b=?", (u["uid"], u["uid"])):
             return fail("你已经绑定过了")
+        if one(conn, "SELECT id FROM pairs WHERE uid_a=? OR uid_b=?",
+               (r["from_uid"], r["from_uid"])):
+            return fail("对方已经和别人配对了")
+        try:
+            _bind_pair(conn, r["from_uid"], u["uid"], r["pair_code"])
+        except ValueError as ex:
+            return fail(str(ex))
         conn.execute("UPDATE pair_requests SET status='accepted',decided_at=? WHERE id=?",
                      (now(), rid))
-        _bind_pair(conn, r["from_uid"], u["uid"], r["pair_code"])
     return ok()
 
 
