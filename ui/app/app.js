@@ -25,14 +25,15 @@
   var BASES_KEY = 'eonest.bases';
   var BASE_KEY = 'eonest.base';
 
+  function isHttps(u) { return /^https:\/\//i.test(String(u || '')); }
+
   function loadBases() {
     var arr = null;
     try {
       arr = JSON.parse(localStorage.getItem(BASES_KEY) || 'null');
     } catch (e) { arr = null; }
-    if (!arr || !arr.length || !arr[0]) return DEF_BASES.slice();
-    return arr.filter(function (u) { return /^https?:\/\//.test(u); }).length
-      ? arr : DEF_BASES.slice();
+    if (!arr || !arr.length || !arr[0]) return DEF_BASES.slice().filter(isHttps);
+    return arr.filter(isHttps).length ? arr.filter(isHttps) : DEF_BASES.slice().filter(isHttps);
   }
 
   var BASE_LIST = loadBases();
@@ -581,9 +582,13 @@
   function applyEndpoints(list) {
     if (!list || !list.length) return;
     var clean = [];
-    list.forEach(function (u) { if (u && clean.indexOf(u) < 0) clean.push(u); });
+    list.forEach(function (u) { if (isHttps(u) && clean.indexOf(u) < 0) clean.push(u); });
     if (!clean.length) return;
     BASE_LIST = clean;
+    if (BASE_LIST.indexOf(BASE) < 0) {
+      BASE = BASE_LIST[0];
+      try { localStorage.setItem(BASE_KEY, BASE); } catch (e) {}
+    }
     try { localStorage.setItem(BASES_KEY, JSON.stringify(clean)); } catch (e) {}
   }
 
@@ -612,6 +617,7 @@
       var u = (inp.value || '').trim();
       if (!u) { err.textContent = '先填地址'; return; }
       if (!/^https?:\/\//i.test(u)) u = 'https://' + u.replace(/^\/+/, '');
+      if (!/^https:\/\//i.test(u)) { err.textContent = '正式版只支持 HTTPS 地址（https:// 开头）'; return; }
       u = u.replace(/\/+$/, '');
       btn.disabled = true; btn.textContent = '连接中…'; err.textContent = '';
       probeBase(u).then(function (good) {
@@ -1870,21 +1876,31 @@
 
   /* ---- 一起看播放 ---- */
   function openWatchPlayer(url, title) {
+    url = String(url || '').trim();
+    if (!/^https?:\/\//i.test(url)) { toast('视频地址不对'); return; }
     var h = [];
     h.push('<div class="sheet-title">' + esc(title || '一起看') + '</div>');
     h.push('<div class="small muted" style="margin:2px 2px 10px;word-break:break-all">' + esc(url) + '</div>');
-    if (/\.(mp4|m3u8|webm|mov)(\?|$)/i.test(url)) {
+    if (isHttps(url) && /\.(mp4|webm|mov)(\?|$)/i.test(url)) {
       h.push('<video src="' + esc(url) + '" controls playsinline style="width:100%;border-radius:14px;background:#000"></video>');
     } else {
-      h.push('<iframe src="' + esc(url) + '" style="width:100%;height:52vh;border:none;border-radius:14px;background:#000"' +
-        ' allowfullscreen referrerpolicy="no-referrer"></iframe>');
+      // 第三方网页不再放进 WebView：避免外部页面拿到原生 JS Bridge
+      h.push('<div class="glass" style="padding:16px;line-height:1.7;border-radius:14px">' +
+        '为保护账号和本机接口，第三方视频页面不再内嵌在 App 里。<br>' +
+        '点下面「浏览器打开」，用系统浏览器或视频 App 播放。</div>');
     }
-    h.push('<div class="sheet-actions"><button class="btn ghost" id="wOpen">浏览器打开</button>' +
-      '<button class="btn" id="wClose">关闭</button></div>');
+    h.push('<div class="sheet-actions"><button class="btn" id="wOpen">浏览器打开</button>' +
+      '<button class="btn ghost" id="wClose">关闭</button></div>');
     openSheet(h.join(''), 'tall');
     $('#wClose').onclick = function () { closeSheet(); };
     $('#wOpen').onclick = function () {
-      if (has('openUrl')) N.openUrl(url); else window.open(url, '_blank');
+      url = url.trim();
+      if (has('openUrl')) {
+        if (!N.openUrl(url)) toast('只支持 http/https 链接');
+      } else {
+        var w = window.open(url, '_blank');
+        if (w) w.opener = null;
+      }
     };
   }
 
@@ -4006,7 +4022,8 @@
   $$('.auth-tabs button').forEach(function (b) {
     b.addEventListener('click', function () { setAuthMode(b.dataset.mode); });
   });
-  $('#authSwitch').addEventListener('click', function () {
+  $('#authSwitch').addEventListener('click', function (e) {
+    e.preventDefault();
     setAuthMode(AUTH_MODE === 'login' ? 'register' : 'login');
   });
   $('#sendCodeBtn').addEventListener('click', sendCode);
