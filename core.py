@@ -13,15 +13,19 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import logging.handlers
 import os
 import secrets
 import smtplib
+import socket
 import sqlite3
 import ssl
 import time
+import urllib.parse
+import urllib.request
 from contextlib import contextmanager
 from email.header import Header
 from email.mime.text import MIMEText
@@ -96,6 +100,168 @@ def endpoints_of(s: dict) -> list[str]:
     if legacy and legacy not in out:
         out.insert(0, legacy)
     return out or list(DEFAULT_ENDPOINTS)
+
+# =========================================================================
+# 服务端抓取白名单（NAS / 音源导入）
+# =========================================================================
+class FetchError(RuntimeError):
+    pass
+
+
+def _parse_allow_text(allowed) -> list[tuple[str, int | None]]:
+    if isinstance(allowed, (list, tuple)):
+        lines = [str(x) for x in allowed]
+    else:
+        lines = str(allowed or "").splitlines()
+    out: list[tuple[str, int | None]] = []
+    for raw in lines:
+        entry = raw.strip().lower()
+        if not entry or entry.startswith("#"):
+            continue
+        if "://" in entry or "/" in entry or "@" in entry or "?" in entry or "#" in entry \
+                or any(ord(c) < 33 for c in entry):
+            raise ValueError("白名单项只写 host 或 host:port")
+        try:
+            u = urllib.parse.urlsplit("//" + entry)
+            host = (u.hostname or "").lower()
+            port = u.port
+        except Exception:
+            raise ValueError("白名单项格式不对：%s" % raw.strip())
+        if not host:
+            raise ValueError("白名单项缺少主机名：%s" % raw.strip())
+        if port is not None and not (1 <= port <= 65535):
+            raise ValueError("白名单端口不对：%s" % raw.strip())
+        item = (host, port)
+        if item not in out:
+            out.append(item)
+    return out
+
+
+def normalize_allow_hosts(text: str) -> str:
+    """后台保存前规范化：小写、去重、一行一个 host[:port]。"""
+    lines = []
+    for host, port in _parse_allow_text(text):
+        h = ("[%s]" % host) if ":" in host else host
+        line = ("%s:%d" % (h, port)) if port is not None else h
+        if line not in lines:
+            lines.append(line)
+    return "\n".join(lines)
+
+
+def allow_entry_for_url(url: str) -> str:
+    """取一个 URL 的 host:port，用于把已配置的音源地址加入本次抓取白名单。"""
+    try:
+        p = urllib.parse.urlsplit(url or "")
+        scheme = p.scheme.lower()
+        if scheme not in ("http", "https"):
+            return ""
+        host = (p.hostname or "").lower()
+        if not host:
+            return ""
+        port = p.port or (443 if scheme == "https" else 80)
+    except Exception:
+        return ""
+    h = ("[%s]" % host) if ":" in host else host
+    return "%s:%d" % (h, port)
+
+
+def _host_allowed(host: str, port: int, entries: list[tuple[str, int | None]]) -> bool:
+    host = host.lower()
+    for eh, ep in entries:
+        if eh != host:
+            continue
+        if ep is None and port in (80, 443):
+            return True
+        if ep is not None and ep == port:
+            return True
+    return False
+
+
+def _ip_forbidden(addr: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(str(addr).split("%", 1)[0])
+    except ValueError:
+        return True
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_unspecified or ip.is_reserved:
+        return True
+    # 阿里云实例元数据地址（不属于 link-local，单独封禁）
+    if str(ip) == "100.100.100.200":
+        return True
+    return False
+
+
+def _check_fetch_target(url: str, entries: list[tuple[str, int | None]]):
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except Exception:
+        raise FetchError("地址格式不对")
+    scheme = parts.scheme.lower()
+    if scheme not in ("http", "https"):
+        raise FetchError("只支持 http/https 地址")
+    if parts.username is not None or parts.password is not None:
+        raise FetchError("地址不能包含账号或密码")
+    host = (parts.hostname or "").lower()
+    if not host:
+        raise FetchError("地址缺少主机名")
+    try:
+        port = parts.port or (443 if scheme == "https" else 80)
+    except ValueError:
+        raise FetchError("端口不对")
+    if not _host_allowed(host, port, entries):
+        raise FetchError("目标不在 NAS/音源白名单里")
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except Exception:
+        raise FetchError("无法解析目标主机")
+    if not infos:
+        raise FetchError("无法解析目标主机")
+    for info in infos:
+        if _ip_forbidden(info[4][0]):
+            raise FetchError("目标解析到被禁止的地址（内网回环/链路本地/元数据等）")
+    return parts
+
+
+class _SafeRedirect(urllib.request.HTTPRedirectHandler):
+    def __init__(self, entries, max_hops: int = 3):
+        self.entries = entries
+        self.max_hops = max_hops
+        self.hops = 0
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        self.hops += 1
+        if self.hops > self.max_hops:
+            raise FetchError("重定向次数过多")
+        target = urllib.parse.urljoin(req.full_url, newurl)
+        old = urllib.parse.urlsplit(req.full_url)
+        new = urllib.parse.urlsplit(target)
+        if old.scheme.lower() == "https" and new.scheme.lower() == "http":
+            raise FetchError("禁止从 HTTPS 降级跳转到 HTTP")
+        _check_fetch_target(target, self.entries)
+        return super().redirect_request(req, fp, code, msg, headers, target)
+
+
+def safe_fetch_text(url: str, allowed_hosts, limit: int = 4_000_000,
+                    timeout: int = 15, user_agent: str = "Eonest/1.3") -> str:
+    """按白名单抓取文本：逐跳校验重定向，封禁回环/链路本地/元数据地址。"""
+    try:
+        entries = _parse_allow_text(allowed_hosts)
+    except ValueError as e:
+        raise FetchError(str(e))
+    if not entries:
+        raise FetchError("未配置允许访问的主机白名单")
+    _check_fetch_target(url, entries)
+    opener = urllib.request.build_opener(_SafeRedirect(entries, 3))
+    req = urllib.request.Request(url, headers={"User-Agent": user_agent})
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            return resp.read(limit).decode("utf-8", "ignore")
+    except FetchError:
+        raise
+    except Exception as e:
+        raise FetchError("抓取失败：%s" % e)
+
 
 # =========================================================================
 # 日志
@@ -387,6 +553,8 @@ DEFAULT_SETTINGS = {
     # 音源 / 视频源（JSON 数组）
     "music_sources": "[]",
     "video_sources": "[]",
+    # App 端设置 NAS 音乐目录时允许访问的主机白名单（每行 host 或 host:port；留空=禁用）
+    "nas_allow_hosts": "",
     # 视频源里导入的片名索引（一起看前端按片名搜索）
     "video_index": "[]",
     # 只允许内网访问的标记（仅用于后台展示，实际由 docker 端口绑定控制）
