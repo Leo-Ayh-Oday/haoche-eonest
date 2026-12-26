@@ -1341,7 +1341,17 @@ async def ui_nas_save(request: Request):
     url = str(form.get("url", "")).strip()
     if url and not url.startswith(("http://", "https://")):
         return fail("地址要以 http:// 或 https:// 开头")
-    fetched = _import_dir(url) if url else []
+    with db() as conn:
+        s = all_settings(conn)
+        allow = (s.get("nas_allow_hosts") or "").strip()
+    fetched = []
+    if url:
+        if not allow:
+            return fail("NAS 音乐目录未开启：请管理员先在后台配置 NAS 白名单", 403)
+        try:
+            fetched = _import_dir(url, "", allow)
+        except core.FetchError as e:
+            return fail(str(e), 400)
     with db() as conn:
         pid = pair_id_of(conn, u["uid"])
         _save_profile(conn, pid, nas_url=url)
@@ -1359,15 +1369,16 @@ def _pub_src(x: dict) -> dict:
     return {k: v for k, v in x.items() if k != "inline"}
 
 
-def _import_dir(url: str, text: str = "") -> list:
+def _import_dir(url: str, text: str = "", allowed_hosts="") -> list:
     """抓 HTTP 目录下的音频文件；text 不为空时直接用（后台直接传的 js/m3u）。"""
     if text:
         html = text
     elif url:
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "Eonest/1.1"})
-            with urllib.request.urlopen(req, timeout=8) as resp:
-                html = resp.read(300_000).decode("utf-8", "ignore")
+            html = core.safe_fetch_text(url, allowed_hosts, limit=300_000, timeout=8,
+                                        user_agent="Eonest/1.1")
+        except core.FetchError:
+            raise
         except Exception as e:
             log.warning("音乐目录抓取失败 %s: %s", url, e)
             return []
@@ -1385,12 +1396,13 @@ def _import_dir(url: str, text: str = "") -> list:
     return out
 
 
-def _import_m3u(url: str, text: str = "") -> list:
+def _import_m3u(url: str, text: str = "", allowed_hosts="") -> list:
     if not text:
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "Eonest/1.1"})
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                text = resp.read(500_000).decode("utf-8", "ignore")
+            text = core.safe_fetch_text(url, allowed_hosts, limit=500_000, timeout=10,
+                                        user_agent="Eonest/1.1")
+        except core.FetchError:
+            raise
         except Exception as e:
             log.warning("m3u 抓取失败 %s: %s", url, e)
             return []
@@ -1422,17 +1434,23 @@ async def music_import(request: Request):
     with db() as conn:
         s = all_settings(conn)
         sources = get_json_setting(s, "music_sources", [])
+        allow_extra = (s.get("nas_allow_hosts") or "").strip()
     src = next((x for x in sources if str(x.get("id")) == sid), None)
     if not src:
         return fail("音源不存在", 404)
     kind = (src.get("type") or "dir").lower()
     text = src.get("inline") or ""
-    if kind == "m3u":
-        items = _import_m3u(src["url"], text)
-    elif kind == "js":
-        items = _import_js(src["url"], text)
-    else:
-        items = _import_dir(src["url"], text)
+    # 后台配置的源 + NAS 白名单才允许后端抓取；每一跳重定向都会重新校验
+    allowed = "\n".join(x for x in (core.allow_entry_for_url(src.get("url") or ""), allow_extra) if x)
+    try:
+        if kind == "m3u":
+            items = _import_m3u(src["url"], text, allowed)
+        elif kind == "js":
+            items = _import_js(src["url"], text, allowed)
+        else:
+            items = _import_dir(src["url"], text, allowed)
+    except core.FetchError as e:
+        return fail(str(e), 400)
     if not items:
         return fail("这个音源没有抓到曲目，检查地址或格式")
     with db() as conn:
@@ -1447,17 +1465,18 @@ async def music_import(request: Request):
     return ok({"count": len(items), "source": src.get("name")})
 
 
-def _fetch_text(url: str, limit: int = 4_000_000) -> str:
-    req = urllib.request.Request(url, headers={"User-Agent": "Eonest/1.3"})
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        return resp.read(limit).decode("utf-8", "ignore")
+def _fetch_text(url: str, limit: int = 4_000_000, allowed_hosts="") -> str:
+    return core.safe_fetch_text(url, allowed_hosts, limit=limit, timeout=15,
+                                user_agent="Eonest/1.3")
 
 
-def _import_js(url: str, text: str = "") -> list:
+def _import_js(url: str, text: str = "", allowed_hosts="") -> list:
     """JS 音源：常见写法是 [{name/title, url}]，也兼容直接写一堆音频链接。"""
     if not text:
         try:
-            text = _fetch_text(url)
+            text = _fetch_text(url, allowed_hosts=allowed_hosts)
+        except core.FetchError:
+            raise
         except Exception as e:
             log.warning("js 音源抓取失败 %s: %s", url, e)
             return []

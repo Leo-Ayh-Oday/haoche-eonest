@@ -962,7 +962,7 @@ def config_page(request: Request, msg: str = ""):
     eps = core.endpoints_of(s)
     texts = "\n".join(str(x) for x in (get_json_setting(s, "unpaired_texts", []) or []))
     return render(request, "config.html", sess=sess, s=s, music=music, video=video,
-                  unpaired_texts=texts,
+                  unpaired_texts=texts, nas_allow_hosts=s.get("nas_allow_hosts", ""),
                   presets=MAP_PRESETS, map_cfg=resolve_map(s), msg=msg, endpoint=(eps[0] if eps else ""),
                   endpoints=eps,
                   fallback=(eps[1] if len(eps) > 1 else ""),
@@ -1352,6 +1352,25 @@ def config_site(request: Request, app_name: str = Form("与安时册"), site_not
     return RedirectResponse("/admin/config?msg=站点设置已保存", status_code=303)
 
 
+@app.post("/admin/config/nas")
+def config_nas(request: Request, nas_allow_hosts: str = Form("")):
+    """App 端可填写的 NAS 主机白名单；留空即禁用 NAS 抓取。"""
+    sess, redir = need(request, "admin")
+    if redir:
+        return redir
+    try:
+        norm = core.normalize_allow_hosts(nas_allow_hosts)
+    except ValueError as e:
+        return RedirectResponse("/admin/config?msg=" + urllib.parse.quote("NAS 白名单格式不对：" + str(e)),
+                                status_code=303)
+    with db() as conn:
+        set_setting(conn, "nas_allow_hosts", norm)
+        audit(conn, sess["username"], "config_nas_allow", norm.replace("\n", ","), ip_of(request))
+    log.info("NAS 白名单更新：%s 项 by %s", len(norm.splitlines()), sess["username"])
+    msg = "NAS 白名单已保存" if norm else "NAS 白名单为空：App 端 NAS 音乐目录已禁用"
+    return RedirectResponse("/admin/config?msg=" + urllib.parse.quote(msg), status_code=303)
+
+
 @app.post("/admin/config/map")
 def config_map(request: Request, map_provider: str = Form("amap"), map_key: str = Form(""),
                map_tile: str = Form(""), map_zoom: str = Form("15")):
@@ -1443,9 +1462,9 @@ async def source_upload(request: Request, kind: str = Form(...), name: str = For
 
 
 def _fetch(url: str, limit: int = 4_000_000) -> str:
-    req = urllib.request.Request(url, headers={"User-Agent": "Eonest/1.3"})
-    with urllib.request.urlopen(req, timeout=20) as resp:
-        return resp.read(limit).decode("utf-8", "ignore")
+    # 音源列表只允许从它自己配置的主机抓，重定向逐跳校验
+    return core.safe_fetch_text(url, core.allow_entry_for_url(url), limit=limit,
+                                timeout=20, user_agent="Eonest/1.3")
 
 
 def _parse_video_list(text: str, base: str) -> list:

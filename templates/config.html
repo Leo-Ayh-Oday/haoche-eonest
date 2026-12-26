@@ -211,6 +211,15 @@
 <div class="grid g2">
   <div class="card">
     <h2>音源 <span class="tag">一起听</span></h2>
+    <div class="sect-title">NAS 白名单（App 自填 NAS 目录时使用）</div>
+    <form method="post" action="/admin/config/nas">
+      <label>允许的 host 或 host:port（一行一个；留空 = 禁用）</label>
+      <textarea name="nas_allow_hosts" rows="3" placeholder="192.168.1.10:5000&#10;nas.example.com">{{ nas_allow_hosts }}</textarea>
+      <div class="small muted" style="margin:4px 0 8px">只填主机和端口，不要带 http://、路径或密码；每一跳重定向也会重新校验。</div>
+      <button class="btn ghost sm">保存白名单</button>
+    </form>
+
+    <div class="sect-title">后台音源（管理员手动配置）</div>
     <form method="post" action="/admin/config/sources/add">
       <input type="hidden" name="kind" value="music">
       <label>名称</label>
