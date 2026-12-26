@@ -83,8 +83,7 @@ docker compose up -d --build
 - 管理后台：`http://127.0.0.1:8001` → 用 `.env` 里的账号登录
 - App 数据服务：`http://127.0.0.1:8000/api/health` 应返回 `{"ok":true,...}`
 
-要让手机连上，用 Nginx / Caddy / frp / cloudflared 把 `8000` 暴露成 **HTTPS 域名**（自签证书也能用，但正式用请上真证书）。
-**`8001` 永远不要暴露到公网。**
+要让手机连上，用 Tailscale Serve（推荐）或 Nginx / Caddy 把 `8000` 暴露成 **HTTPS**；1.4.0 起客户端只接受受系统信任的 HTTPS 地址，明文 HTTP 会被 Android 网络策略拦截。**`8001` 永远不要暴露到公网。**
 
 ### 第一次使用（必须做）
 
@@ -101,8 +100,8 @@ docker compose up -d --build
 需要 JDK 17+ 与 Android SDK（build-tools 35+、platform android-36）：
 
 ```bash
-# 先准备自己的签名证书（只需一次；证书丢了就没法覆盖升级）
-keytool -genkeypair -v -keystore my-release.jks -alias eonest \
+# 先准备自己的签名证书（只需一次；JKS 格式，证书丢了就没法覆盖升级）
+keytool -genkeypair -v -storetype JKS -keystore my-release.jks -alias eonest \
   -keyalg RSA -keysize 2048 -validity 10000
 
 export ANDROID_SDK=$HOME/Android/Sdk
@@ -129,19 +128,20 @@ export EONEST_KS_PASS='你的口令'
 
 所有状态都在 `data/`：
 
-- `eonest.db`（SQLite，WAL 模式，含 `-wal` / `-shm`）
-- `static/img/`（上传的图）、`static/dl/`（安装包）
+- `eonest.db`（SQLite，WAL 模式，含 `-wal` / `-shm`）——留言、相册/头像/背景、位置、清单、账号、设置、反馈都在库里，图片以 data URL 存在 SQLite，不是 `static/img/`
+- `static/dl/`（APK 模板与后台生成的安装包）
 - `logs/`（按天切分，保留 14 天）
-- `apk/`（签名材料）
+- `apk/`（JKS 签名证书与 `keystore.pass`，绝不能公开）
 
-备份直接打包 `data/`；恢复就是把 `data/` 放回去再 `docker compose up -d`。
+备份时不要只热拷贝 `eonest.db`：WAL 模式下要用 SQLite Online Backup（或停掉写入后一起复制 db/wal/shm），并把整个 `data/` 一起加密打包。恢复前先停服务并备份现网数据。
 
 ## 安全须知
 
-- 管理后台只绑 `127.0.0.1`，要远程进请走 SSH 隧道，别开公网端口；
-- `.env`、`*.jks`、`keystore.pass`、`data/` 都已在 `.gitignore` 里，别手动传上去；
-- 强烈建议全站 HTTPS，App 端地址也是 `https://` 优先；
-- 数据库里存的是明文业务数据（消息、图片路径），运营者自己负责合规与告知。
+- 管理后台只绑 `127.0.0.1`；远程管理只走 SSH 隧道或 Tailscale 私有网络，别开公网端口；
+- `.env`、`*.jks`、`keystore.pass`、`data/` 都已在 `.gitignore` 里，别手动提交；
+- App 1.4.0 强制 HTTPS；后台「NAS 白名单」留空时 App 自填 NAS 地址会被拒绝；
+- 第三方视频页面不再内嵌 WebView，只交给系统浏览器打开；
+- 数据库里存的是明文业务数据（消息、图片），运营者自己负责合规与告知。
 
 ## 许可
 
@@ -150,4 +150,11 @@ export EONEST_KS_PASS='你的口令'
 
 ## 版本
 
-当前 `1.3.24`（`versionCode 154`）。版本号三处同步：`core.py`、`ui/app/app.js`、`android/AndroidManifest.xml`。
+当前 `1.4.0`（`versionCode 155`，个人维护版）。版本号三处同步：`core.py`、`ui/app/app.js`、`android/AndroidManifest.xml`。
+
+## 个人维护版（1.4.0）变更
+
+- 修复留言路由（PR #2）：`/api/ui/message` 写入 `messages`，不再误入 `feedback`；通知轮询读取 `days` 分组并支持第一条留言。
+- 权限与隔离：`viewer` 只读、仅 `owner` 管理管理员；配对空间使用随机 `space_key`，同一对用户重配可恢复，换伴侣不复用。
+- 安全：只允许 HTTPS；移除第三方 iframe 嵌入（视频交系统浏览器打开）；图片 URL 不再携带会话 token；NAS 与音源抓取需白名单并逐跳校验重定向；APK 自更新校验证书、包名、版本。
+- 部署：补齐 `.gitignore`、`.dockerignore`、`.env.example` 与依赖锁定；不使用 `zip` CLI 构建 APK。
